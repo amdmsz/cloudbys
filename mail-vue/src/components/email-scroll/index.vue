@@ -553,16 +553,9 @@ const accountShow = computed(() => {
 
 function htmlToText(email) {
   if (email.content) {
-
-    const tempDiv = document.createElement('div');
-
-    tempDiv.innerHTML = email.content.replace(
-        /<(img|iframe|object|embed|video|audio|source|link)[^>]*>/gi, ''
-    );
-
-    const scriptsAndStyles = tempDiv.querySelectorAll('script, style, title');
-    scriptsAndStyles.forEach(el => el.remove());
-    let text = tempDiv.textContent || tempDiv.innerText || '';
+    const doc = new DOMParser().parseFromString(String(email.content), 'text/html');
+    doc.querySelectorAll('script, style, title, noscript, template').forEach(el => el.remove());
+    let text = doc.body?.textContent || '';
     text = text.replace(/\s+/g, ' ').trim();
     return cleanSpace(text)
   }

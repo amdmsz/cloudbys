@@ -1,3 +1,5 @@
+import objSecUtils from '../utils/obj-sec-utils';
+
 const kvObjService = {
 
 	async putObj(c, key, content, metadata) {
@@ -18,24 +20,27 @@ const kvObjService = {
 	},
 
 	async getObj(c, key) {
-		const obj = await c.env.kv.getWithMetadata(key, { type: "arrayBuffer"});
+		const normKey = objSecUtils.normalizeKey(key);
+		if (!objSecUtils.isSafePublicObjectKey(normKey)) {
+			return null;
+		}
+		const obj = await c.env.kv.getWithMetadata(normKey, { type: "arrayBuffer"});
 		if (!obj.value) {
 			return null;
 		}
 
 		return new Response(obj.value, {
-			headers: {
-				'Content-Type': obj.metadata?.contentType || 'application/octet-stream',
-				'Content-Disposition': obj.metadata?.contentDisposition || null,
-				'Cache-Control': obj.metadata?.cacheControl || null
-			}
+			headers: objSecUtils.buildSafeObjectHeaders(
+				normKey,
+				obj.metadata?.contentType,
+				obj.metadata?.contentDisposition,
+				obj.metadata?.cacheControl
+			)
 		});
 	},
 
 	async toObjResp(c, key) {
-
 		return await this.getObj(c, key);
-
 	}
 
 };

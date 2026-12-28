@@ -21,6 +21,30 @@ import oauthService from "./oauth-service";
 
 const userService = {
 
+	isSuperAdminCaller(c) {
+		const caller = c.get?.('user');
+		return Boolean(caller && c.env.admin && caller.email === c.env.admin);
+	},
+
+	async assertCanManageTarget(c, targetUserId) {
+		const target = await this.selectByIdIncludeDel(c, Number(targetUserId));
+		if (!target) {
+			throw new BizError(t('notExistUser'), 404);
+		}
+		if (!this.isSuperAdminCaller(c)) {
+			const defRole = await roleService.selectDefaultRole(c);
+			const isProtectedTarget =
+				(c.env.admin && target.email === c.env.admin) ||
+				Number(target.userId) === 1 ||
+				Number(target.type) === 0 ||
+				(defRole && Number(target.type) !== Number(defRole.roleId));
+			if (isProtectedTarget) {
+				throw new BizError(t('unauthorized'), 403);
+			}
+		}
+		return target;
+	},
+
 	async loginUserInfo(c, userId) {
 
 		const userRow = await userService.selectById(c, userId);
@@ -58,7 +82,7 @@ const userService = {
 
 		const { password } = params;
 
-		if (password < 6) {
+		if (!password || typeof password !== 'string' || password.length < 6) {
 			throw new BizError(t('pwdMinLength'));
 		}
 		const { salt, hash } = await cryptoUtils.hashPassword(password);
@@ -95,15 +119,24 @@ const userService = {
 	},
 
 	async delete(c, userId) {
+		await this.assertCanManageTarget(c, userId);
 		await orm(c).update(user).set({ isDel: isDel.DELETE }).where(eq(user.userId, userId)).run();
 		await c.env.kv.delete(kvConst.AUTH_INFO + userId)
 	},
 
 	async physicsDelete(c, params) {
 		let { userIds } = params;
-		userIds = userIds.split(',').map(Number);
+		userIds = String(userIds || '').split(',').map(Number).filter(n => Number.isInteger(n) && n > 0);
+		if (userIds.length === 0) return;
+		for (const uid of userIds) {
+			const target = await this.assertCanManageTarget(c, uid);
+			if (c.env.admin && target.email === c.env.admin) {
+				throw new BizError(t('unauthorized'), 403);
+			}
+		}
 		await accountService.physicsDeleteByUserIds(c, userIds);
 		await oauthService.deleteByUserIds(c, userIds);
+		await Promise.all(userIds.map(uid => c.env.kv.delete(kvConst.AUTH_INFO + uid)));
 		await orm(c).delete(user).where(inArray(user.userId, userIds)).run();
 	},
 
@@ -111,13 +144,11 @@ const userService = {
 
 		let { num, size, email, timeSort, status } = params;
 
-		size = Number(size);
-		num = Number(num);
-		timeSort = Number(timeSort);
-		params.isDel = Number(params.isDel);
-		if (size > 50) {
-			size = 50;
-		}
+		size = Math.min(50, Math.max(1, Number(size) || 20));
+		num = Math.max(1, Number(num) || 1);
+		timeSort = Number(timeSort) || 0;
+		params.isDel = Number(params.isDel) || 0;
+		status = status !== undefined && status !== '' ? Number(status) : -1;
 
 		num = (num - 1) * size;
 
@@ -214,6 +245,8 @@ const userService = {
 			}
 
 			user.sendAction = sendAction;
+			delete user.password;
+			delete user.salt;
 		}
 
 		return { list, total };
@@ -249,6 +282,7 @@ const userService = {
 	async setPwd(c, params) {
 
 		const { password, userId } = params;
+		await this.assertCanManageTarget(c, userId);
 		await this.resetPassword(c, { password }, userId);
 		await c.env.kv.delete(KvConst.AUTH_INFO + userId);
 	},
@@ -256,6 +290,7 @@ const userService = {
 	async setStatus(c, params) {
 
 		const { status, userId } = params;
+		await this.assertCanManageTarget(c, userId);
 
 		await orm(c)
 			.update(user)
@@ -271,6 +306,7 @@ const userService = {
 	async setType(c, params) {
 
 		const { type, userId } = params;
+		await this.assertCanManageTarget(c, userId);
 
 		const roleRow = await roleService.selectById(c, type);
 
@@ -278,11 +314,19 @@ const userService = {
 			throw new BizError(t('roleNotExist'));
 		}
 
+		if (!this.isSuperAdminCaller(c)) {
+			const defRole = await roleService.selectDefaultRole(c);
+			if (!defRole || Number(type) !== Number(defRole.roleId)) {
+				throw new BizError(t('unauthorized'), 403);
+			}
+		}
+
 		await orm(c)
 			.update(user)
 			.set({ type })
 			.where(eq(user.userId, userId))
 			.run();
+		await c.env.kv.delete(KvConst.AUTH_INFO + userId);
 
 	},
 
@@ -324,10 +368,17 @@ const userService = {
 			throw new BizError(t('isRegAccount'));
 		}
 
-		const role = roleService.selectById(c, type);
+		const role = await roleService.selectById(c, type);
 
 		if (!role) {
 			throw new BizError(t('roleNotExist'));
+		}
+
+		if (!this.isSuperAdminCaller(c)) {
+			const defRole = await roleService.selectDefaultRole(c);
+			if (!defRole || Number(type) !== Number(defRole.roleId)) {
+				throw new BizError(t('unauthorized'), 403);
+			}
 		}
 
 		const { salt, hash } = await saltHashUtils.hashPassword(password);
@@ -351,6 +402,7 @@ const userService = {
 
 	async restore(c, params) {
 		const { userId, type } = params
+		await this.assertCanManageTarget(c, userId);
 		await orm(c)
 			.update(user)
 			.set({ isDel: isDel.NORMAL })

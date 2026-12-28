@@ -8,9 +8,7 @@ import accountService from './account-service';
 import BizError from '../error/biz-error';
 import emailUtils from '../utils/email-utils';
 import fileUtils from '../utils/file-utils';
-import { Resend } from 'resend';
 import attService from './att-service';
-import { parseHTML } from 'linkedom';
 import userService from './user-service';
 import roleService from './role-service';
 import user from '../entity/user';
@@ -51,7 +49,7 @@ const emailService = {
 
 		if (isNaN(allReceive)) {
 			let accountRow = await accountService.selectById(c, accountId);
-			allReceive = accountRow.allReceive;
+			allReceive = (accountRow && accountRow.userId === userId) ? accountRow.allReceive : 0;
 		}
 
 		const query = orm(c)
@@ -144,8 +142,8 @@ const emailService = {
 			.run();
 	},
 
-	receive(c, params, cidAttList, r2domain) {
-		params.content = this.imgReplace(params.content, cidAttList, r2domain)
+	async receive(c, params, cidAttList, r2domain) {
+		params.content = await this.imgReplace(params.content, cidAttList, r2domain)
 		return orm(c).insert(email).values({ ...params }).returning().get();
 	},
 
@@ -166,7 +164,7 @@ const emailService = {
 
 		const { resendTokens, r2Domain, send, domainList } = await settingService.query(c);
 
-		let { imageDataList, html } = await attService.toImageUrlHtml(c, content);
+		let { imageDataList, html } = await attService.toImageUrlHtml(c, content, userId);
 
 		//判断是否关闭发件功能
 		if (send === settingConst.send.CLOSE) {
@@ -252,7 +250,7 @@ const emailService = {
 
 			emailRow = await this.selectById(c, emailId);
 
-			if (!emailRow) {
+			if (!emailRow || emailRow.userId !== userId) {
 				throw new BizError(t('notExistEmailReply'));
 			}
 
@@ -301,7 +299,7 @@ const emailService = {
 		imageDataList = imageDataList.map(item => ({...item, contentId: `<${item.contentId}>`}))
 
 		//把图片标签cid标签切换会通用url
-		html = this.imgReplace(html, imageDataList, r2Domain);
+		html = await this.imgReplace(html, imageDataList, r2Domain);
 
 		//封装数据保存到数据库
 		const emailData = {};
@@ -412,15 +410,20 @@ const emailService = {
 	},
 
 	async sendByResend(resendToken, params) {
-		const resend = new Resend(resendToken);
-
+		const rawAttachments = await this.toResendAttachments(params.attachments);
 		const sendForm = {
 			from: `${params.name} <${params.accountEmail}>`,
 			to: [...params.receiveEmail],
 			subject: params.subject,
 			text: params.text,
 			html: params.html,
-			attachments: await this.toResendAttachments(params.attachments)
+			attachments: rawAttachments.map(att => ({
+				content: att.content,
+				filename: att.filename,
+				path: att.path,
+				content_type: att.contentType,
+				content_id: att.contentId
+			}))
 		};
 
 		if (params.sendType === 'reply') {
@@ -430,7 +433,26 @@ const emailService = {
 			};
 		}
 
-		return await resend.emails.send(sendForm);
+		const res = await fetch('https://api.resend.com/emails', {
+			method: 'POST',
+			headers: {
+				'Authorization': `Bearer ${resendToken}`,
+				'Content-Type': 'application/json'
+			},
+			body: JSON.stringify(sendForm)
+		});
+		const json = await res.json().catch(() => ({}));
+		if (!res.ok) {
+			return {
+				data: null,
+				error: {
+					message: json?.message || json?.error?.message || `Resend HTTP ${res.status}`,
+					statusCode: res.status,
+					name: json?.name || 'application_error'
+				}
+			};
+		}
+		return { data: json, error: null };
 	},
 
 	async toCloudflareAttachments(attachments) {
@@ -650,47 +672,44 @@ const emailService = {
 
 	},
 
-	imgReplace(content, cidAttList, r2domain) {
+	async imgReplace(content, cidAttList, r2domain) {
 
 		if (!content) {
 			return ''
 		}
 
-		const { document } = parseHTML(content);
-
-		const images = Array.from(document.querySelectorAll('img'));
-
+		const ossDomain = domainUtils.toOssDomain(r2domain);
 		const useAtts = []
 
-		for (const img of images) {
+		const res = new HTMLRewriter().on('img', {
+			element(img) {
+				const src = img.getAttribute('src');
+				if (src && src.startsWith('cid:') && cidAttList) {
 
-			const src = img.getAttribute('src');
-			if (src && src.startsWith('cid:') && cidAttList) {
+					const cid = src.replace(/^cid:/, '');
+					const attCidIndex = cidAttList.findIndex(cidAtt => cidAtt.contentId.replace(/^<|>$/g, '') === cid);
 
-				const cid = src.replace(/^cid:/, '');
-				const attCidIndex = cidAttList.findIndex(cidAtt => cidAtt.contentId.replace(/^<|>$/g, '') === cid);
+					if (attCidIndex > -1) {
+						const cidAtt = cidAttList[attCidIndex];
+						img.setAttribute('src', '{{domain}}' + cidAtt.key);
+						useAtts.push(cidAtt)
+					}
 
-				if (attCidIndex > -1) {
-					const cidAtt = cidAttList[attCidIndex];
-					img.setAttribute('src', '{{domain}}' + cidAtt.key);
-					useAtts.push(cidAtt)
 				}
 
+				if (src && ossDomain && src.startsWith(ossDomain + '/')) {
+					img.setAttribute('src', src.replace(ossDomain + '/', '{{domain}}'));
+				}
 			}
+		}).transform(new Response(String(content), { headers: { 'content-type': 'text/html; charset=utf-8' } }));
 
-			r2domain = domainUtils.toOssDomain(r2domain)
-
-			if (src && src.startsWith(r2domain + '/')) {
-				img.setAttribute('src', src.replace(r2domain + '/', '{{domain}}'));
-			}
-
-		}
+		const out = await res.text();
 
 		useAtts.forEach(att => {
 			att.type = attConst.type.EMBED
 		})
 
-		return document.toString();
+		return out;
 	},
 
 	selectById(c, emailId) {
@@ -706,7 +725,7 @@ const emailService = {
 
 		if (isNaN(allReceive)) {
 			let accountRow = await accountService.selectById(c, accountId);
-			allReceive = accountRow.allReceive;
+			allReceive = (accountRow && accountRow.userId === userId) ? accountRow.allReceive : 0;
 		}
 
 		let list = await orm(c).select({...email}).from(email)

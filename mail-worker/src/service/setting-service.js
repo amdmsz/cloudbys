@@ -9,8 +9,17 @@ import BizError from '../error/biz-error';
 import {t} from '../i18n/i18n'
 import verifyRecordService from './verify-record-service';
 import userContext from '../security/user-context';
+import objSecUtils from '../utils/obj-sec-utils';
 
 const settingService = {
+
+	assertSuperAdmin(c) {
+		const caller = c.get?.('user');
+		const adminEmail = String(c.env?.admin || '').trim().toLowerCase();
+		if (!caller || !adminEmail || String(caller.email || '').trim().toLowerCase() !== adminEmail) {
+			throw new BizError(t('unauthorized'), 403);
+		}
+	},
 
 	async refresh(c) {
 		const settingRow = await orm(c).select().from(setting).get();
@@ -124,6 +133,13 @@ const settingService = {
 	},
 
 	async set(c, params) {
+		this.assertSuperAdmin(c);
+		if (params.endpoint !== undefined && !objSecUtils.isSafeS3Endpoint(params.endpoint)) {
+			throw new BizError('Invalid S3 endpoint', 400);
+		}
+		if (params.r2Domain !== undefined && params.r2Domain && !/^https:\/\/[a-zA-Z0-9.-]+(?::\d+)?\/?$/.test(String(params.r2Domain).trim())) {
+			throw new BizError('Invalid R2 domain', 400);
+		}
 		const settingData = await this.query(c);
 		let resendTokens = { ...settingData.resendTokens, ...params.resendTokens };
 		Object.keys(resendTokens).forEach(domain => {
@@ -149,6 +165,7 @@ const settingService = {
 	},
 
 	async deleteBackground(c) {
+		this.assertSuperAdmin(c);
 
 		const { background } = await this.query(c);
 		if (!background) return
@@ -167,6 +184,7 @@ const settingService = {
 	},
 
 	async setBackground(c, params) {
+		this.assertSuperAdmin(c);
 
 		let { background } = params
 
@@ -195,6 +213,7 @@ const settingService = {
 
 
 	async setBlacklist(c, params) {
+		this.assertSuperAdmin(c);
 		const { blackSubject, blackContent, blackFrom  } = params
 		await orm(c).update(setting).set({ blackSubject, blackContent, blackFrom }).run();
 		await this.refresh(c);
@@ -220,7 +239,7 @@ const settingService = {
 			background: settingRow.background,
 			loginOpacity: settingRow.loginOpacity,
 			loginDarkenFactor: settingRow.loginDarkenFactor,
-			domainList: settingRow.loginDomain === 1 && !token ? [] : settingRow.domainList,
+			domainList: (settingRow.loginDomain === 1 || settingRow.register === 1) && !token ? [] : settingRow.domainList,
 			regKey: settingRow.regKey,
 			regVerifyOpen: settingRow.regVerifyOpen,
 			addVerifyOpen: settingRow.addVerifyOpen,

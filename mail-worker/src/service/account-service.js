@@ -147,12 +147,12 @@ const accountService = {
 		const user = await userService.selectById(c, userId);
 		const accountRow = await this.selectById(c, accountId);
 
-		if (accountRow.email === user.email) {
-			throw new BizError(t('delMyAccount'));
+		if (!accountRow || accountRow.userId !== user.userId) {
+			throw new BizError(t('noUserAccount'));
 		}
 
-		if (accountRow.userId !== user.userId) {
-			throw new BizError(t('noUserAccount'));
+		if (accountRow.email === user.email) {
+			throw new BizError(t('delMyAccount'));
 		}
 
 		await orm(c).update(account).set({ isDel: isDel.DELETE }).where(
@@ -247,23 +247,27 @@ const accountService = {
 	},
 
 	async setAllReceive(c, params, userId) {
-		let a = null
 		const { accountId } = params;
-		const accountRow = await this.selectById(c, accountId);
-		if (accountRow.userId !== userId) {
+		const accountRow = await this.selectById(c, Number(accountId));
+		if (!accountRow || accountRow.userId !== userId) {
 			return;
 		}
 		await orm(c).update(account).set({ allReceive: accountConst.allReceive.CLOSE }).where(eq(account.userId, userId)).run();
-		await orm(c).update(account).set({ allReceive: accountRow.allReceive ? 0 : 1 }).where(eq(account.accountId, accountId)).run();
+		await orm(c).update(account).set({ allReceive: accountRow.allReceive ? 0 : 1 }).where(eq(account.accountId, accountRow.accountId)).run();
 	},
 
 	async setAsTop(c, params, userId) {
 		const { accountId } = params;
+		const accountRow = await this.selectById(c, Number(accountId));
+		if (!accountRow || accountRow.userId !== userId) {
+			return;
+		}
 		const userRow = await userService.selectById(c, userId);
 		const mainAccountRow = await accountService.selectByEmailIncludeDel(c, userRow.email);
+		if (!mainAccountRow) return;
 		let mainSort = mainAccountRow.sort === 0 ? 2 : mainAccountRow.sort + 1;
 		await orm(c).update(account).set({ sort: mainSort }).where(eq(account.email, userRow.email )).run();
-		await orm(c).update(account).set({ sort: mainSort - 1 }).where(and(eq(account.accountId, accountId),eq(account.userId,userId))).run();
+		await orm(c).update(account).set({ sort: mainSort - 1 }).where(and(eq(account.accountId, accountRow.accountId),eq(account.userId,userId))).run();
 	}
 };
 

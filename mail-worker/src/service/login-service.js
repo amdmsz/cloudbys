@@ -209,40 +209,44 @@ const loginService = {
 
 		const userRow = await userService.selectByEmailIncludeDel(c, email);
 
-		if (!userRow) {
-			throw new BizError(t('notExistUser'));
-		}
-
-		if(userRow.isDel === isDel.DELETE) {
-			throw new BizError(t('isDelUser'));
+		if (!noVerifyPwd) {
+			const dummySalt = userRow?.salt || 'AAAAAAAAAAAAAAAAAAAAAA==';
+			const dummyHash = userRow?.password || 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+			const pwdOk = await cryptoUtils.verifyPassword(password, dummySalt, dummyHash);
+			if (!userRow || userRow.isDel === isDel.DELETE || !pwdOk) {
+				throw new BizError(t('IncorrectPwd'));
+			}
+		} else if (!userRow || userRow.isDel === isDel.DELETE) {
+			throw new BizError(t('IncorrectPwd'));
 		}
 
 		if(userRow.status === userConst.status.BAN) {
 			throw new BizError(t('isBanUser'));
 		}
 
-		if (!await cryptoUtils.verifyPassword(password, userRow.salt, userRow.password) && !noVerifyPwd) {
-			throw new BizError(t('IncorrectPwd'));
-		}
+		const safeUser = { ...userRow };
+		delete safeUser.password;
+		delete safeUser.salt;
 
 		const uuid = uuidv4();
 		const jwt = await JwtUtils.generateToken(c,{ userId: userRow.userId, token: uuid });
 
 		let authInfo = await c.env.kv.get(KvConst.AUTH_INFO + userRow.userId, { type: 'json' });
 
-		if (authInfo && (authInfo.user.email === userRow.email)) {
+		if (authInfo && (authInfo.user?.email === userRow.email)) {
 
 			if (authInfo.tokens.length > 10) {
 				authInfo.tokens.shift();
 			}
 
+			authInfo.user = safeUser;
 			authInfo.tokens.push(uuid);
 
 		} else {
 
 			authInfo = {
 				tokens: [],
-				user: userRow,
+				user: safeUser,
 				refreshTime: dayjs().toISOString()
 			};
 

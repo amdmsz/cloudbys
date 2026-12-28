@@ -1,3 +1,5 @@
+import objSecUtils from './obj-sec-utils';
+
 const encoder = new TextEncoder();
 
 const saltHashUtils = {
@@ -24,14 +26,16 @@ const saltHashUtils = {
 
 	async verifyPassword(inputPassword, salt, storedHash) {
 		const hash = await this.genHashPassword(inputPassword, salt);
-		return hash === storedHash;
+		return objSecUtils.timingSafeEqualStr(hash, String(storedHash || ''));
 	},
 
-	genRandomPwd(length = 8) {
+	genRandomPwd(length = 16) {
 		const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+		const rand = new Uint32Array(length);
+		crypto.getRandomValues(rand);
 		let result = '';
 		for (let i = 0; i < length; i++) {
-			result += chars.charAt(Math.floor(Math.random() * chars.length));
+			result += chars.charAt(rand[i] % chars.length);
 		}
 		return result;
 	}

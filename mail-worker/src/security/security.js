@@ -7,6 +7,7 @@ import userService from '../service/user-service';
 import permService from '../service/perm-service';
 import { t } from '../i18n/i18n'
 import app from '../hono/hono';
+import objSecUtils from '../utils/obj-sec-utils';
 
 const exclude = [
 	'/login',
@@ -35,12 +36,14 @@ const requirePerms = [
 	'/role/tree',
 	'/role/set',
 	'/role/setDefault',
+	'/role/selectUse',
 	'/allEmail/list',
 	'/allEmail/delete',
 	'/allEmail/batchDelete',
 	'/allEmail/latest',
 	'/setting/setBackground',
 	'/setting/deleteBackground',
+	'/setting/setBlacklist',
 	'/setting/set',
 	'/setting/query',
 	'/user/delete',
@@ -69,21 +72,21 @@ const premKey = {
 	'my:delete': ['/my/delete'],
 	'role:add': ['/role/add'],
 	'role:set': ['/role/set','/role/setDefault'],
-	'role:query': ['/role/list', '/role/tree'],
+	'role:query': ['/role/list', '/role/tree', '/role/selectUse'],
 	'role:delete': ['/role/delete'],
-	'user:query': ['/user/list','/user/allAccount'],
-	'user:add': ['/user/add'],
+	'user:query': ['/user/list','/user/allAccount', '/role/selectUse'],
+	'user:add': ['/user/add', '/role/selectUse'],
 	'user:reset-send': ['/user/resetSendCount'],
 	'user:set-pwd': ['/user/setPwd'],
 	'user:set-status': ['/user/setStatus', '/user/restore'],
-	'user:set-type': ['/user/setType'],
+	'user:set-type': ['/user/setType', '/role/selectUse'],
 	'user:delete': ['/user/delete','/user/deleteAccount'],
 	'all-email:query': ['/allEmail/list','/allEmail/latest'],
 	'all-email:delete': ['/allEmail/delete','/allEmail/batchDelete'],
 	'setting:query': ['/setting/query'],
 	'setting:set': ['/setting/set', '/setting/setBackground','/setting/deleteBackground','/setting/setBlacklist'],
 	'analysis:query': ['/analysis/echarts'],
-	'reg-key:add': ['/regKey/add'],
+	'reg-key:add': ['/regKey/add', '/role/selectUse'],
 	'reg-key:query': ['/regKey/list','/regKey/history'],
 	'reg-key:delete': ['/regKey/delete','/regKey/clearNotUse'],
 };
@@ -104,7 +107,12 @@ app.use('*', async (c, next) => {
 
 		const userPublicToken = await c.env.kv.get(KvConst.PUBLIC_KEY);
 		const publicToken = c.req.header(constant.TOKEN_HEADER);
-		if (publicToken !== userPublicToken) {
+		if (
+			typeof userPublicToken !== 'string' ||
+			userPublicToken.length < 32 ||
+			typeof publicToken !== 'string' ||
+			!(await objSecUtils.timingSafeEqualStr(publicToken.trim(), userPublicToken.trim()))
+		) {
 			throw new BizError(t('publicTokenFail'), 401);
 		}
 		return await next();

@@ -5,10 +5,10 @@ import r2Service from './r2-service';
 import constant from '../const/constant';
 import fileUtils from '../utils/file-utils';
 import { attConst } from '../const/entity-const';
-import { parseHTML } from 'linkedom';
 import { v4 as uuidv4 } from 'uuid';
 import domainUtils from '../utils/domain-uitls';
 import settingService from "./setting-service";
+import objSecUtils from '../utils/obj-sec-utils';
 
 const attService = {
 
@@ -16,16 +16,12 @@ const attService = {
 
 		for (let attachment of attachments) {
 
-			let metadate = {
-				contentType: attachment.mimeType,
-			}
-
-			if (!attachment.contentId) {
-				metadate.contentDisposition = `attachment;filename=${attachment.filename}`
-			} else {
-				metadate.contentDisposition = `inline;filename=${attachment.filename}`
-				metadate.cacheControl = `max-age=259200`
-			}
+			const metadate = objSecUtils.sanitizeWriteMetadata(
+				attachment.key,
+				attachment.mimeType,
+				attachment.filename,
+				Boolean(attachment.contentId)
+			);
 
 			await r2Service.putObj(c, attachment.key, attachment.content, metadate);
 
@@ -47,75 +43,79 @@ const attService = {
 		).all();
 	},
 
-	async toImageUrlHtml(c, content) {
+	async toImageUrlHtml(c, content, userId = 0) {
+
+		if (!content) {
+			return { imageDataList: [], html: '' };
+		}
 
 		const { r2Domain } = await settingService.query(c);
-
-		const { document } = parseHTML(content);
-
-		const images = Array.from(document.querySelectorAll('img'));
+		const ossDomain = domainUtils.toOssDomain(r2Domain);
 
 		let imageDataList = [];
 
-		for (const img of images) {
+		const rewrittenRes = new HTMLRewriter().on('img', {
+			async element(img) {
+				//邮件正文base64图片转cid附件
+				const src = img.getAttribute('src');
+				if (src && src.startsWith('data:image')) {
+					const file = fileUtils.base64ToFile(src);
+					const buff = await file.arrayBuffer();
+					const cid = uuidv4().replace(/-/g, '');
+					const key = constant.ATTACHMENT_PREFIX + await fileUtils.getBuffHash(buff) + fileUtils.getExtFileName(file.name);
 
-			//邮件正文base64图片转cid附件
-			const src = img.getAttribute('src');
-			if (src && src.startsWith('data:image')) {
-				const file = fileUtils.base64ToFile(src);
-				const buff = await file.arrayBuffer();
-				const cid = uuidv4().replace(/-/g, '');
-				const key = constant.ATTACHMENT_PREFIX + await fileUtils.getBuffHash(buff) + fileUtils.getExtFileName(file.name);
+					img.setAttribute('src', 'cid:' + cid);
 
-				img.setAttribute('src', 'cid:' + cid);
+					const attData = {};
+					attData.key = key;
+					attData.filename = file.name;
+					attData.mimeType = file.type;
+					attData.size = file.size;
+					attData.buff = buff;
+					attData.content = fileUtils.base64ToDataStr(src);
+					attData.contentId = cid;
 
-				const attData = {};
-				attData.key = key;
-				attData.filename = file.name;
-				attData.mimeType = file.type;
-				attData.size = file.size;
-				attData.buff = buff;
-				attData.content = fileUtils.base64ToDataStr(src);
-				attData.contentId = cid;
-
-				imageDataList.push(attData);
-			}
-
-			//邮件正文站内图片转cid附件
-			if (src && (src.startsWith(domainUtils.toOssDomain(r2Domain)) || src.startsWith('attachments/'))) {
-
-				const cid = uuidv4().replace(/-/g, '')
-				img.setAttribute('src', 'cid:' + cid);
-
-				const attData = {};
-
-				if (src.startsWith(domainUtils.toOssDomain(r2Domain))) {
-					attData.key = src.replace(domainUtils.toOssDomain(r2Domain) + '/','');
+					imageDataList.push(attData);
 				}
 
-				if (src.startsWith('attachments/')) {
-					attData.key = src;
+				//邮件正文站内图片转cid附件
+				if (src && ((ossDomain && src.startsWith(ossDomain)) || src.startsWith('attachments/'))) {
+
+					const cid = uuidv4().replace(/-/g, '')
+					img.setAttribute('src', 'cid:' + cid);
+
+					const attData = {};
+
+					if (ossDomain && src.startsWith(ossDomain)) {
+						attData.key = src.replace(ossDomain + '/','');
+					}
+
+					if (src.startsWith('attachments/')) {
+						attData.key = src;
+					}
+
+					attData.contentId = cid;
+					attData.type = attConst.type.EMBED;
+					imageDataList.push(attData);
+
 				}
 
-				attData.contentId = cid;
-				attData.type = attConst.type.EMBED;
-				imageDataList.push(attData);
+				const hasInlineWidth = img.hasAttribute('width');
+				const style = img.getAttribute('style') || '';
+				const hasStyleWidth = /(^|\s)width\s*:\s*[^;]+/.test(style);
 
+				if (!hasInlineWidth && !hasStyleWidth) {
+					const newStyle = (style ? style.trim().replace(/;$/, '') + '; ' : '') + 'max-width: 100%;';
+					img.setAttribute('style', newStyle);
+				}
 			}
+		}).transform(new Response(String(content), { headers: { 'content-type': 'text/html; charset=utf-8' } }));
 
-			const hasInlineWidth = img.hasAttribute('width');
-			const style = img.getAttribute('style') || '';
-			const hasStyleWidth = /(^|\s)width\s*:\s*[^;]+/.test(style);
+		const rewrittenHtml = await rewrittenRes.text();
 
-			if (!hasInlineWidth && !hasStyleWidth) {
-				const newStyle = (style ? style.trim().replace(/;$/, '') + '; ' : '') + 'max-width: 100%;';
-				img.setAttribute('style', newStyle);
-			}
-		}
-
-		//查询已有内嵌url图片信息
+		//查询已有内嵌url图片信息（严格限定当前用户归属，防跨租户附件引用 IDOR）
 		const keys = [...new Set(imageDataList.filter(item => !item.content).map(item => item.key))];
-		const dbImageList  = await this.selectOneByKeys(c, keys);
+		const dbImageList  = await this.selectOneByKeys(c, keys, userId);
 
 		//设置给当前附件
 		await Promise.all(imageDataList.map(async image => {
@@ -143,7 +143,7 @@ const attService = {
 
 		imageDataList = imageDataList.filter(image => image.content);
 
-		return { imageDataList, html: document.toString() };
+		return { imageDataList, html: rewrittenHtml };
 	},
 
 	async saveSendAtt(c, attList, userId, accountId, emailId) {
@@ -165,10 +165,12 @@ const attService = {
 		await orm(c).insert(att).values(attDataList).run();
 
 		for (let att of attList) {
-			await r2Service.putObj(c, att.key, att.buff, {
-				contentType: att.type,
-				contentDisposition: `attachment;filename=${att.filename}`
-			});
+			await r2Service.putObj(
+				c,
+				att.key,
+				att.buff,
+				objSecUtils.sanitizeWriteMetadata(att.key, att.type, att.filename, false)
+			);
 		}
 
 	},
@@ -183,11 +185,12 @@ const attService = {
 			if (!attData.buff) {
 				continue;
 			}
-			await r2Service.putObj(c, attData.key, attData.buff, {
-				contentType: attData.mimeType,
-				cacheControl: `max-age=259200`,
-				contentDisposition: `inline;filename=${attData.filename}`
-			});
+			await r2Service.putObj(
+				c,
+				attData.key,
+				attData.buff,
+				objSecUtils.sanitizeWriteMetadata(attData.key, attData.mimeType, attData.filename, true)
+			);
 			delete attData.buff;
 		}
 
@@ -262,11 +265,12 @@ const attService = {
 		await this.removeAttByField(c, "account_id", [accountId])
 	},
 
-	selectOneByKeys(c, keys) {
+	selectOneByKeys(c, keys, userId = 0) {
 		if (!keys || keys.length === 0) {
 			return []
 		}
-		return orm(c).select().from(att).where(inArray(att.key, keys)).orderBy(desc(att.attId)).groupBy(att.key).all();
+		const cond = userId > 0 ? and(inArray(att.key, keys), eq(att.userId, userId)) : inArray(att.key, keys);
+		return orm(c).select().from(att).where(cond).orderBy(desc(att.attId)).groupBy(att.key).all();
 	}
 };
 

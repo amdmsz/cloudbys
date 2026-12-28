@@ -11,6 +11,7 @@ on:
 jobs:
   Deploy-cloud-mail:
     name: 🏗️ Build and Deploy
+    if: ${{ vars.CLOUDFLARE_ACCOUNT_ID != '' }}
     runs-on: ubuntu-latest
 
     env:

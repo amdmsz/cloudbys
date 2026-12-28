@@ -18,20 +18,95 @@ const container = ref(null)
 const contentBox = ref(null)
 let shadowRoot = null
 
+const FORBIDDEN_TAGS = [
+  'script', 'iframe', 'frame', 'frameset', 'object', 'embed', 'applet',
+  'base', 'meta', 'link', 'form', 'input', 'button', 'textarea', 'select',
+  'portal', 'foreignObject', 'animate', 'animateMotion', 'animateTransform',
+  'set', 'audio', 'video', 'source', 'track'
+]
+
+const URL_ATTRS = new Set(['href', 'src', 'xlink:href', 'action', 'formaction', 'background', 'poster', 'data'])
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp);base64,[a-z0-9+/=\s]+$/i
+
+function sanitizeCssText(css) {
+  if (!css || typeof css !== 'string') return ''
+  return css
+    .replace(/@import[^;{}]*(?:;|$)/gi, '')
+    .replace(/expression\s*\([^)]*\)/gi, '')
+    .replace(/url\s*\(\s*['"]?\s*(?:javascript|vbscript|data\s*:\s*text\/html)[^)]*\)/gi, 'none')
+}
+
+function sanitizeInlineStyleDeclaration(decl) {
+  if (!decl || typeof decl !== 'string') return ''
+  if (/[<>{}]|expression\s*\(|(?:javascript|vbscript)\s*:|-moz-binding|behavior\s*:/i.test(decl)) {
+    return ''
+  }
+  return decl
+}
+
+function sanitizeEmailHtml(rawHtml) {
+  const doc = new DOMParser().parseFromString(String(rawHtml || ''), 'text/html')
+  const rawBodyStyle = doc.body?.getAttribute('style') || ''
+  const safeBodyStyle = sanitizeInlineStyleDeclaration(rawBodyStyle)
+
+  doc.querySelectorAll(FORBIDDEN_TAGS.join(',')).forEach(el => el.remove())
+
+  // Preserve safe <style> blocks from <head> inside <body> if present
+  const headStyles = []
+  doc.head?.querySelectorAll('style').forEach(styleEl => {
+    const cleaned = sanitizeCssText(styleEl.textContent || '')
+    if (cleaned) headStyles.push(cleaned)
+  })
+
+  doc.body?.querySelectorAll('*').forEach(el => {
+    if (el.tagName.toLowerCase() === 'style') {
+      el.textContent = sanitizeCssText(el.textContent || '')
+    }
+    for (const attr of Array.from(el.attributes)) {
+      const name = attr.name.toLowerCase()
+      const val = attr.value || ''
+      if (name.startsWith('on') || name === 'srcdoc' || name === 'formaction') {
+        el.removeAttribute(attr.name)
+        continue
+      }
+      if (URL_ATTRS.has(name)) {
+        const compact = val.replace(/[\u0000-\u0020\s]+/g, '')
+        const lower = compact.toLowerCase()
+        if (
+          lower.startsWith('javascript:') ||
+          lower.startsWith('vbscript:') ||
+          (lower.startsWith('data:') && !(name === 'src' && SAFE_DATA_IMAGE_RE.test(compact)))
+        ) {
+          el.removeAttribute(attr.name)
+          continue
+        }
+      }
+      if (name === 'style' && !sanitizeInlineStyleDeclaration(val) && val.trim() !== '') {
+        el.removeAttribute(attr.name)
+      }
+    }
+    if (el.tagName.toLowerCase() === 'a') {
+      el.setAttribute('rel', 'noopener noreferrer')
+      if (!el.getAttribute('target')) {
+        el.setAttribute('target', '_blank')
+      }
+    }
+  })
+
+  return {
+    safeBodyStyle,
+    headStyles,
+    cleanedHtml: doc.body ? doc.body.innerHTML : ''
+  }
+}
+
 function updateContent() {
   if (!shadowRoot) return;
 
-  // 1. 提取 <body> 的 style 属性（如果存在）
-  const bodyStyleRegex = /<body[^>]*style="([^"]*)"[^>]*>/i;
-  const bodyStyleMatch = props.html.match(bodyStyleRegex);
-  const bodyStyle = bodyStyleMatch ? bodyStyleMatch[1] : '';
+  const { safeBodyStyle, headStyles, cleanedHtml } = sanitizeEmailHtml(props.html)
 
-  // 2. 移除 <body> 标签（保留内容）
-  const cleanedHtml = props.html.replace(/<\/?body[^>]*>/gi, '');
-
-  // 3. 将 body 的 style 应用到 .shadow-content
-  shadowRoot.innerHTML = `
-    <style>
+  const styleEl = document.createElement('style')
+  styleEl.textContent = `
       :host {
         all: initial;
         width: 100%;
@@ -63,7 +138,7 @@ function updateContent() {
         width: fit-content;
         height: fit-content;
         min-width: 100%;
-        ${bodyStyle ? bodyStyle : ''} /* 注入 body 的 style */
+        ${safeBodyStyle}
       }
 
       img:not(table img) {
@@ -71,11 +146,14 @@ function updateContent() {
         height: auto !important;
       }
 
-    </style>
-    <div class="shadow-content">
-      ${cleanedHtml}
-    </div>
-  `;
+      ${headStyles.join('\n')}
+  `
+
+  const contentDiv = document.createElement('div')
+  contentDiv.className = 'shadow-content'
+  contentDiv.innerHTML = cleanedHtml
+
+  shadowRoot.replaceChildren(styleEl, contentDiv)
 }
 
 function autoScale() {

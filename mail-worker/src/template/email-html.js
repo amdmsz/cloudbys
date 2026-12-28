@@ -1,11 +1,10 @@
-import { parseHTML } from 'linkedom';
 import domainUtils from '../utils/domain-uitls';
 
 export default function emailHtmlTemplate(html, domain) {
 
-	const { document } = parseHTML(html);
-	document.querySelectorAll('script').forEach(script => script.remove());
-	html = document.toString();
+	html = String(html || '')
+		.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+		.replace(/<script\b[^>]*\/?>/gi, '');
 	html = html.replace(/{{domain}}/g, domainUtils.toOssDomain(domain) + '/');
 
 	return `<!DOCTYPE html>
@@ -126,8 +125,8 @@ export default function emailHtmlTemplate(html, domain) {
             hostElement.style.zoom = scale;
         }
 
-        // 使用示例
-        const exampleHtml = \`${html}\`;
+        // 使用安全 JSON 序列化防止模板字符串与闭合 script 注入
+        const exampleHtml = ${JSON.stringify(html).replace(/</g, '\\u003c')};
 
         // 渲染HTML
         renderHTML(exampleHtml);

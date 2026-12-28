@@ -13,7 +13,16 @@ import emailUtils from '../utils/email-utils';
 
 const roleService = {
 
+	assertSuperAdmin(c) {
+		const caller = c.get?.('user');
+		const adminEmail = String(c.env?.admin || '').trim().toLowerCase();
+		if (!caller || !adminEmail || String(caller.email || '').trim().toLowerCase() !== adminEmail) {
+			throw new BizError(t('unauthorized'), 403);
+		}
+	},
+
 	async add(c, params, userId) {
+		this.assertSuperAdmin(c);
 
 		let { name, permIds, banEmail, availDomain } = params;
 
@@ -63,6 +72,7 @@ const roleService = {
 	},
 
 	async setRole(c, params) {
+		this.assertSuperAdmin(c);
 
 		let { name, permIds, roleId, banEmail, availDomain } = params;
 
@@ -93,6 +103,7 @@ const roleService = {
 	},
 
 	async delete(c, params) {
+		this.assertSuperAdmin(c);
 
 		const { roleId } = params;
 
@@ -124,6 +135,7 @@ const roleService = {
 	},
 
 	async setDefault(c, params) {
+		this.assertSuperAdmin(c);
 		const roleRow = await orm(c).select().from(role).where(eq(role.roleId, params.roleId)).get();
 		if (!roleRow) {
 			throw new BizError(t('roleNotExist'));

@@ -50,6 +50,21 @@ watch(() => uiStore.changePreview, () => {
   showNotice(uiStore.previewData)
 })
 
+function sanitizeNoticeHtml(raw) {
+  const doc = new DOMParser().parseFromString(String(raw || ''), 'text/html');
+  doc.querySelectorAll('script, iframe, object, embed, form, meta, base, link').forEach(el => el.remove());
+  doc.body?.querySelectorAll('*').forEach(el => {
+    for (const attr of Array.from(el.attributes)) {
+      const n = attr.name.toLowerCase();
+      const v = (attr.value || '').replace(/[\u0000-\u0020\s]+/g, '').toLowerCase();
+      if (n.startsWith('on') || n === 'srcdoc' || v.startsWith('javascript:') || v.startsWith('vbscript:') || v.startsWith('data:text/html')) {
+        el.removeAttribute(attr.name);
+      }
+    }
+  });
+  return doc.body ? doc.body.innerHTML : '';
+}
+
 function showNotice(data) {
 
   if (data.notice === 1) {
@@ -60,10 +75,11 @@ function showNotice(data) {
     elNotification.close()
   }
 
+  const safeWidth = Math.max(180, Math.min(1200, Number(data.noticeWidth) || 340));
   const style = document.createElement('style');
-  style.innerHTML = `
+  style.textContent = `
   .custom-notice.el-notification {
-    --el-notification-width: min(${data.noticeWidth}px,calc(100% - 30px)) !important;
+    --el-notification-width: min(${safeWidth}px,calc(100% - 30px)) !important;
   }
   `;
 
@@ -71,7 +87,7 @@ function showNotice(data) {
 
   elNotification = ElNotification({
     title: data.noticeTitle,
-    message: `<div style="width: 100%;height: 100%;">${data.noticeContent}</div>`,
+    message: `<div style="width: 100%;height: 100%;">${sanitizeNoticeHtml(data.noticeContent)}</div>`,
     type: data.noticeType === 'none' ? '' : data.noticeType,
     duration: data.noticeDuration,
     position: data.noticePosition,

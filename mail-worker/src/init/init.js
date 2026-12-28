@@ -1,14 +1,19 @@
 import settingService from '../service/setting-service';
 import emailUtils from '../utils/email-utils';
 import {emailConst} from "../const/entity-const";
+import objSecUtils from '../utils/obj-sec-utils';
 
 const dbInit = {
 	async init(c) {
 
 		const secret = c.req.param('secret');
 
-		if (secret !== c.env.jwt_secret) {
-			return c.text('❌ JWT secret mismatch');
+		if (
+			typeof c.env.jwt_secret !== 'string' ||
+			c.env.jwt_secret.length === 0 ||
+			!(await objSecUtils.timingSafeEqualStr(String(secret || ''), c.env.jwt_secret))
+		) {
+			return c.text('❌ JWT secret mismatch', 403);
 		}
 
 		await this.intDB(c);

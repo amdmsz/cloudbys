@@ -1,7 +1,7 @@
 import BizError from '../error/biz-error';
 import orm from '../entity/orm';
 import { v4 as uuidv4 } from 'uuid';
-import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ne, sql } from 'drizzle-orm';
 import saltHashUtils from '../utils/crypto-utils';
 import cryptoUtils from '../utils/crypto-utils';
 import emailUtils from '../utils/email-utils';
@@ -14,12 +14,21 @@ import { isDel, roleConst } from '../const/entity-const';
 import email from '../entity/email';
 import userService from './user-service';
 import KvConst from '../const/kv-const';
+import objSecUtils from '../utils/obj-sec-utils';
 
 const publicService = {
 
 	async emailList(c, params) {
 
-		let { toEmail, content, subject, sendName, sendEmail, timeSort, num, size, type , isDel } = params
+		let { toEmail, content, subject, sendName, sendEmail, timeSort, num, size, type , isDel: delFilter } = params || {};
+
+		if (!toEmail || typeof toEmail !== 'string' || !verifyUtils.isEmail(toEmail.trim())) {
+			throw new BizError(t('notEmail'), 400);
+		}
+		toEmail = toEmail.trim();
+		if (c.env.admin && toEmail.toLowerCase() === String(c.env.admin).toLowerCase()) {
+			throw new BizError(t('unauthorized'), 403);
+		}
 
 		const query = orm(c).select({
 				emailId: email.emailId,
@@ -35,54 +44,43 @@ const publicService = {
 				isDel: email.isDel,
 		}).from(email)
 
-		if (!size) {
-			size = 20
-		}
+		size = Math.min(50, Math.max(1, Number(size) || 20));
+		num = Math.max(1, Number(num) || 1);
+		const offset = (num - 1) * size;
 
-		if (!num) {
-			num = 1
-		}
+		let conditions = [
+			sql`${email.toEmail} COLLATE NOCASE = ${toEmail}`
+		];
 
-		size = Number(size);
-		num = Number(num);
-
-		num = (num - 1) * size;
-
-		let conditions = []
-
-		if (toEmail) {
-			conditions.push(sql`${email.toEmail} COLLATE NOCASE LIKE ${toEmail}`)
-		}
-
-		if (sendEmail) {
+		if (sendEmail && typeof sendEmail === 'string') {
 			conditions.push(sql`${email.sendEmail} COLLATE NOCASE LIKE ${sendEmail}`)
 		}
 
-		if (sendName) {
+		if (sendName && typeof sendName === 'string') {
 			conditions.push(sql`${email.name} COLLATE NOCASE LIKE ${sendName}`)
 		}
 
-		if (subject) {
+		if (subject && typeof subject === 'string') {
 			conditions.push(sql`${email.subject} COLLATE NOCASE LIKE ${subject}`)
 		}
 
-		if (content) {
+		if (content && typeof content === 'string') {
 			conditions.push(sql`${email.content} COLLATE NOCASE LIKE ${content}`)
 		}
 
 		if (type || type === 0) {
-			conditions.push(eq(email.type, type))
+			conditions.push(eq(email.type, Number(type)))
 		}
 
-		if (isDel || isDel === 0) {
-			conditions.push(eq(email.isDel, isDel))
+		if (delFilter || delFilter === 0) {
+			conditions.push(eq(email.isDel, Number(delFilter)))
 		}
 
-		if (conditions.length === 1) {
-			query.where(...conditions)
-		} else if (conditions.length > 1) {
-			query.where(and(...conditions))
+		if (c.env.admin) {
+			conditions.push(ne(email.toEmail, c.env.admin));
 		}
+
+		query.where(and(...conditions));
 
 		if (timeSort === 'asc') {
 			query.orderBy(asc(email.emailId));
@@ -90,26 +88,31 @@ const publicService = {
 			query.orderBy(desc(email.emailId));
 		}
 
-		return query.limit(size).offset(num);
+		return query.limit(size).offset(offset);
 
 	},
 
 	async addUser(c, params) {
-		const { list } = params;
+		const { list } = params || {};
 
-		if (list.length === 0) return;
+		if (!Array.isArray(list) || list.length === 0) return;
+		if (list.length > 50) {
+			throw new BizError(t('unauthorized'), 400);
+		}
+
+		const domainList = Array.isArray(c.env.domain) ? c.env.domain : JSON.parse(c.env.domain || '[]');
 
 		for (const emailRow of list) {
-			if (!verifyUtils.isEmail(emailRow.email)) {
+			if (!emailRow || !verifyUtils.isEmail(emailRow.email)) {
 				throw new BizError(t('notEmail'));
 			}
 
-			if (!c.env.domain.includes(emailUtils.getDomain(emailRow.email))) {
+			if (!domainList.includes(emailUtils.getDomain(emailRow.email))) {
 				throw new BizError(t('notEmailDomain'));
 			}
 
 			const { salt, hash } = await saltHashUtils.hashPassword(
-				emailRow.password || cryptoUtils.genRandomPwd()
+				emailRow.password || cryptoUtils.genRandomPwd(16)
 			);
 
 			emailRow.salt = salt;
@@ -117,33 +120,36 @@ const publicService = {
 		}
 
 
-		const activeIp = reqUtils.getIp(c);
+		const activeIp = String(reqUtils.getIp(c) || '');
 		const { os, browser, device } = reqUtils.getUserAgent(c);
 		const activeTime = dayjs().format('YYYY-MM-DD HH:mm:ss');
 
-		const roleList = await roleService.roleSelectUse(c);
-		const defRole = roleList.find(roleRow => roleRow.isDefault === roleConst.isDefault.OPEN);
+		const defRole = await roleService.selectDefaultRole(c);
+		if (!defRole) {
+			throw new BizError(t('roleNotExist'));
+		}
+		const defaultRoleId = defRole.roleId;
 
 		const userList = [];
 
 		for (const emailRow of list) {
-			let { email, hash, salt, roleName } = emailRow;
-			let type = defRole.roleId;
+			const addr = emailRow.email.trim();
+			const { hash, salt } = emailRow;
 
-			if (roleName) {
-				const roleRow = roleList.find(role => role.name === roleName);
-				type = roleRow ? roleRow.roleId : type;
-			}
-
-			const userSql = `INSERT INTO user (email, password, salt, type, os, browser, active_ip, create_ip, device, active_time, create_time)
-			VALUES ('${email}', '${hash}', '${salt}', '${type}', '${os}', '${browser}', '${activeIp}', '${activeIp}', '${device}', '${activeTime}', '${activeTime}')`
-
-			const accountSql = `INSERT INTO account (email, name, user_id)
-			VALUES ('${email}', '${emailUtils.getName(email)}', 0);`;
-
-			userList.push(c.env.db.prepare(userSql));
-			userList.push(c.env.db.prepare(accountSql));
-
+			// Strictly force default ordinary role (ignore any caller-supplied roleName!) and bind parameters!
+			userList.push(
+				c.env.db
+					.prepare(
+						`INSERT INTO user (email, password, salt, type, os, browser, active_ip, create_ip, device, active_time, create_time)
+						 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+					)
+					.bind(addr, hash, salt, defaultRoleId, os || '', browser || '', activeIp, activeIp, device || '', activeTime, activeTime)
+			);
+			userList.push(
+				c.env.db
+					.prepare(`INSERT INTO account (email, name, user_id) VALUES (?, ?, 0)`)
+					.bind(addr, emailUtils.getName(addr))
+			);
 		}
 
 		userList.push(c.env.db.prepare(`UPDATE account SET user_id = (SELECT user_id FROM user WHERE user.email = account.email) WHERE user_id = 0;`))
@@ -151,11 +157,10 @@ const publicService = {
 		try {
 			await c.env.db.batch(userList);
 		} catch (e) {
-			if(e.message.includes('SQLITE_CONSTRAINT')) {
-				throw new BizError(t('emailExistDatabase'))
-			} else {
-				throw e
+			if (e?.message?.includes('SQLITE_CONSTRAINT')) {
+				throw new BizError(t('emailExistDatabase'));
 			}
+			throw new BizError('操作失败', 500);
 		}
 
 	},
@@ -173,20 +178,20 @@ const publicService = {
 
 	async verifyUser(c, params) {
 
-		const { email, password } = params
-
-		const userRow = await userService.selectByEmailIncludeDel(c, email);
-
-		if (email !== c.env.admin) {
-			throw new BizError(t('notAdmin'));
+		const { email: inputEmail, password } = params || {};
+		if (!inputEmail || !password || typeof inputEmail !== 'string' || typeof password !== 'string') {
+			throw new BizError(t('IncorrectPwd'), 401);
 		}
 
-		if (!userRow || userRow.isDel === isDel.DELETE) {
-			throw new BizError(t('notExistUser'));
-		}
+		const userRow = await userService.selectByEmailIncludeDel(c, inputEmail);
+		const isAdmin = Boolean(c.env.admin) && await objSecUtils.timingSafeEqualStr(inputEmail.toLowerCase(), String(c.env.admin).toLowerCase());
 
-		if (!await cryptoUtils.verifyPassword(password, userRow.salt, userRow.password)) {
-			throw new BizError(t('IncorrectPwd'));
+		const salt = userRow?.salt || 'AAAAAAAAAAAAAAAAAAAAAA==';
+		const stored = userRow?.password || 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+		const pwdOk = await cryptoUtils.verifyPassword(password, salt, stored);
+
+		if (!isAdmin || !userRow || userRow.isDel === isDel.DELETE || !pwdOk) {
+			throw new BizError(t('IncorrectPwd'), 401);
 		}
 	}
 

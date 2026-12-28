@@ -1,5 +1,3 @@
-import { parseHTML } from 'linkedom';
-
 const emailUtils = {
 
 	getDomain(email) {
@@ -31,12 +29,26 @@ const emailUtils = {
 	htmlToText(content) {
 		if (!content) return ''
 		try {
-			const wrappedContent = content.includes('<body')
-				? content
-				: `<!DOCTYPE html><html><body>${content}</body></html>`;
-			const { document } = parseHTML(wrappedContent);
-			document.querySelectorAll('style, script, title').forEach(el => el.remove());
-			let text = document.body.innerText;
+			const text = String(content)
+				.replace(/<!--[\s\S]*?-->/g, ' ')
+				.replace(/<(?:script|style|title|head|noscript)\b[^>]*>[\s\S]*?<\/(?:script|style|title|head|noscript)>/gi, ' ')
+				.replace(/<(?:br|hr)\b[^>]*\/?>/gi, '\n')
+				.replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote|section|article|header|footer|table)>/gi, '\n')
+				.replace(/<[^>]+>/g, ' ')
+				.replace(/&nbsp;/gi, ' ')
+				.replace(/&amp;/gi, '&')
+				.replace(/&lt;/gi, '<')
+				.replace(/&gt;/gi, '>')
+				.replace(/&quot;/gi, '"')
+				.replace(/&#39;|&apos;/gi, "'")
+				.replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+					const cp = parseInt(hex, 16);
+					return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ' ';
+				})
+				.replace(/&#(\d+);/g, (_, dec) => {
+					const cp = parseInt(dec, 10);
+					return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : ' ';
+				});
 			return this.formatText(text);
 		} catch (e) {
 			console.error(e)
